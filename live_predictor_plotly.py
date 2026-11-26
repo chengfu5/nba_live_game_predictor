@@ -9,6 +9,7 @@ from nba_api.stats.endpoints import scoreboardv2, LeagueStandingsV3
 from datetime import datetime, timedelta
 import requests
 import re
+from espn_fallback import fetch_espn_game
 
 # --- 1. Initialize Dash App and Load Model ---
 app = dash.Dash(__name__)
@@ -166,11 +167,13 @@ def find_games_for_dropdown():
     print(f"Fetching games for NBA day: {target_date_str}")
 
     games = find_games_on_date(target_date_str)
-    
+    games_date = target_date_str
+
     if not games:
         print(f"No games found for {target_date_str}, using fallback date.")
         fallback_date = '2024-04-10'
         games = find_games_on_date(fallback_date, find_finished_games=True)
+        games_date = fallback_date
         if not games:
             return [{'label': 'No games found', 'value': 'NONE', 'home_tricode': 'N/A', 'away_tricode': 'N/A', 'status': '', 'home_wins': 0, 'home_losses': 0, 'away_wins': 0, 'away_losses': 0}]
     
@@ -184,6 +187,8 @@ def find_games_for_dropdown():
         'home_losses': game.get('HOME_LOSSES', 0),
         'away_wins': game.get('AWAY_WINS', 0),
         'away_losses': game.get('AWAY_LOSSES', 0),
+        # Needed to look the game up on ESPN if the NBA CDN is unavailable.
+        'game_date': str(game.get('GAME_DATE_EST') or games_date)[:10],
     } for game in games]
 
 
@@ -269,8 +274,31 @@ if not GAMES_TODAY:
 
 GAME_INFO_MAP = {game['value']: { # Note: 'value' is the game_id from the dropdown options
     'home': game['home_tricode'],
-    'away': game['away_tricode']
+    'away': game['away_tricode'],
+    'date': game.get('game_date'),
 } for game in GAMES_TODAY if game['value'] != 'NONE'}
+
+
+def fetch_live_game_data(game_id):
+    """Return (actions, box_game_data, source) for a game.
+
+    Tries the NBA CDN live feeds first; if either request fails, falls back to
+    ESPN (reshaped to the same format) so the rest of the callback is unchanged.
+    """
+    try:
+        pbp_resp = requests.get(f"https://cdn.nba.com/static/json/liveData/playbyplay/playbyplay_{game_id}.json", timeout=10)
+        pbp_resp.raise_for_status()
+        box_resp = requests.get(f"https://cdn.nba.com/static/json/liveData/boxscore/boxscore_{game_id}.json", timeout=10)
+        box_resp.raise_for_status()
+        actions = pbp_resp.json().get('game', {}).get('actions', [])
+        return actions, box_resp.json().get('game', {}), 'NBA'
+    except (requests.RequestException, ValueError) as cdn_error:
+        info = GAME_INFO_MAP.get(game_id, {})
+        if not info.get('date'):
+            raise
+        print(f"NBA CDN unavailable for {game_id} ({cdn_error}); falling back to ESPN.")
+        actions, box_game_data = fetch_espn_game(info['date'], info['home'], info['away'])
+        return actions, box_game_data, 'ESPN'
 
 # --- MODIFIED: Construct the tab labels with team records ---
 game_tabs = []
@@ -377,20 +405,15 @@ clientside_callback(
 def update_live_charts(n, game_id):
     if not game_id:
         empty_fig = go.Figure().update_layout(title="Please select a game to track", xaxis_visible=False, yaxis_visible=False, paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)')
-        return empty_fig, empty_fig, "", ""
+        return empty_fig, empty_fig, "", "", "", html.Ul(), html.Div(), html.Div()
 
     try:
-        live_url = f"https://cdn.nba.com/static/json/liveData/playbyplay/playbyplay_{game_id}.json"
-        response = requests.get(live_url, timeout=10).json()
-        df = pd.DataFrame(response.get('game', {}).get('actions', []))
-
-        box_url = f"https://cdn.nba.com/static/json/liveData/boxscore/boxscore_{game_id}.json"
-        box_response = requests.get(box_url, timeout=10).json()
-        box_game_data = box_response.get('game', {})
+        actions, box_game_data, data_source = fetch_live_game_data(game_id)
+        df = pd.DataFrame(actions)
 
         if df.empty:
             empty_fig = go.Figure().update_layout(title="Waiting for game to start or for first play to be logged...", paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)')
-            return empty_fig, empty_fig, "Awaiting Data", "Awaiting Data"
+            return empty_fig, empty_fig, "Awaiting Data", "Awaiting Data", "", html.Ul(), html.Div(), html.Div()
 
         df['HOME_SCORE'] = pd.to_numeric(df['scoreHome']).ffill().fillna(0).astype(int)
         df['AWAY_SCORE'] = pd.to_numeric(df['scoreAway']).ffill().fillna(0).astype(int)
@@ -451,6 +474,8 @@ def update_live_charts(n, game_id):
 
         time_display = f" {simple_clock} - {period_display}"
         score_text = f"FINAL: {away_team} {away_score} @ {home_score} {home_team}" if is_game_over else f"{away_team} {away_score} @ {home_score} {home_team} | Time: {time_display}"
+        if data_source == 'ESPN':
+            commentary_text = f"{commentary_text} (data via ESPN)"
 
         period_end_indices = df.groupby('PERIOD').tail(1).index.tolist()
         period_end_plays = [i + 1 for i in period_end_indices]

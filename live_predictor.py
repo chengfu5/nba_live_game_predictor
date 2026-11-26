@@ -7,6 +7,7 @@ import os
 import requests
 import re
 import matplotlib.pyplot as plt
+from espn_fallback import fetch_espn_game
 
 # --- NEW: Plotting Functions ---
 
@@ -171,11 +172,15 @@ def run_live_predictor():
         while game_is_live:
             try:
                 live_url = f"https://cdn.nba.com/static/json/liveData/playbyplay/playbyplay_{game_id}.json"
-                response = requests.get(live_url, timeout=30)
-                response.raise_for_status()
-                live_data = response.json()
-                
-                plays = live_data.get('game', {}).get('actions', [])
+                try:
+                    response = requests.get(live_url, timeout=30)
+                    response.raise_for_status()
+                    plays = response.json().get('game', {}).get('actions', [])
+                except (requests.RequestException, ValueError) as cdn_error:
+                    # NBA CDN unavailable: fall back to ESPN (returned in the same shape).
+                    print(f"NBA CDN unavailable ({cdn_error}); falling back to ESPN.")
+                    game_date = str(selected_game.get('GAME_DATE_EST') or today_str)[:10]
+                    plays, _ = fetch_espn_game(game_date, home_team_name, away_team_name)
                 
                 if not plays:
                     game_status = selected_game['GAME_STATUS_TEXT']
