@@ -37,7 +37,7 @@ MANIFEST
 venv/
 env/
 ENV/
-.python-version
+# .python-version is committed: Render reads it to pick the Python version.
 
 # --- Testing / coverage / linting ---
 .pytest_cache/
