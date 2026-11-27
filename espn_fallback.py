@@ -53,6 +53,61 @@ def _to_iso_clock(display_value):
     return f"PT{mins:02d}M{secs:02d}.{frac}S"
 
 
+ESPN_GAME_ID_PREFIX = 'espn-'
+
+
+def _status_text(status_type):
+    """Map ESPN status to ScoreboardV2-style GAME_STATUS_TEXT ('7:00 PM ET', 'Final', ...)."""
+    short = status_type.get('shortDetail', '')
+    if status_type.get('completed'):
+        return short if short.startswith('Final') else 'Final'
+    if status_type.get('state') == 'pre':
+        # '11/27 - 7:00 PM EST' -> '7:00 PM ET'
+        return short.split(' - ', 1)[-1].replace(' EST', ' ET').replace(' EDT', ' ET')
+    return short  # in progress, e.g. '5:12 - 3rd' or 'Halftime'
+
+
+def _record(competitor):
+    for rec in competitor.get('records', []):
+        if rec.get('type') == 'total':
+            wins, _, losses = rec.get('summary', '').partition('-')
+            return _to_int(wins), _to_int(losses)
+    return 0, 0
+
+
+def fetch_espn_games(game_date, timeout=10):
+    """List games on a date (YYYY-MM-DD) as ScoreboardV2-style records.
+
+    GAME_ID is the ESPN event id prefixed with 'espn-', so callers can tell
+    these games have no NBA game id and must use ESPN for live data too.
+    """
+    resp = requests.get(f"{ESPN_BASE}/scoreboard",
+                        params={'dates': game_date.replace('-', '')}, timeout=timeout)
+    resp.raise_for_status()
+
+    games = []
+    for event in resp.json().get('events', []):
+        competition = (event.get('competitions') or [{}])[0]
+        sides = {c.get('homeAway'): c for c in competition.get('competitors', [])}
+        if 'home' not in sides or 'away' not in sides:
+            continue
+        home_tricode = _nba_tricode(sides['home'].get('team', {}).get('abbreviation', ''))
+        away_tricode = _nba_tricode(sides['away'].get('team', {}).get('abbreviation', ''))
+        _event_id_cache[(game_date, home_tricode, away_tricode)] = event['id']
+        home_wins, home_losses = _record(sides['home'])
+        away_wins, away_losses = _record(sides['away'])
+        games.append({
+            'GAME_ID': f"{ESPN_GAME_ID_PREFIX}{event['id']}",
+            'GAME_DATE_EST': game_date,
+            'HOME_TEAM_ABBREVIATION': home_tricode,
+            'VISITOR_TEAM_ABBREVIATION': away_tricode,
+            'GAME_STATUS_TEXT': _status_text(competition.get('status', event.get('status', {})).get('type', {})),
+            'HOME_WINS': home_wins, 'HOME_LOSSES': home_losses,
+            'AWAY_WINS': away_wins, 'AWAY_LOSSES': away_losses,
+        })
+    return games
+
+
 def find_espn_event_id(game_date, home_tricode, away_tricode, timeout=10):
     """Find the ESPN event id for a game, matched on date (YYYY-MM-DD) and NBA tricodes."""
     key = (game_date, home_tricode, away_tricode)
@@ -125,13 +180,14 @@ def _team_box_players(team_block):
     return players
 
 
-def fetch_espn_game(game_date, home_tricode, away_tricode, timeout=10):
+def fetch_espn_game(game_date, home_tricode, away_tricode, timeout=10, event_id=None):
     """Fetch a game from ESPN and return (actions, box_game_data) in NBA CDN shape.
 
-    Raises LookupError if no matching ESPN event is found, and
-    requests.RequestException on network/HTTP errors.
+    Pass event_id when it is already known; otherwise the game is matched on
+    date and tricodes. Raises LookupError if no matching ESPN event is found,
+    and requests.RequestException on network/HTTP errors.
     """
-    event_id = find_espn_event_id(game_date, home_tricode, away_tricode, timeout=timeout)
+    event_id = event_id or find_espn_event_id(game_date, home_tricode, away_tricode, timeout=timeout)
     if not event_id:
         raise LookupError(f"No ESPN event for {away_tricode} @ {home_tricode} on {game_date}")
 

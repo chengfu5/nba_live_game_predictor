@@ -9,7 +9,16 @@ from nba_api.stats.endpoints import scoreboardv2, LeagueStandingsV3
 from datetime import datetime, timedelta
 import requests
 import re
-from espn_fallback import fetch_espn_game
+import time
+from espn_fallback import fetch_espn_game, fetch_espn_games, ESPN_GAME_ID_PREFIX
+
+# stats.nba.com often blocks or hangs for cloud hosts. Keep its timeout short and,
+# after a failure, skip it for a while so page loads go straight to ESPN.
+STATS_API_TIMEOUT = 10
+STATS_API_RETRY_AFTER_SECONDS = 30 * 60
+GAMES_CACHE_SECONDS = 120
+_stats_api_down_until = 0.0
+_games_cache = {}  # (date_str, find_finished_games) -> (fetched_at, games)
 
 # --- 1. Initialize Dash App and Load Model ---
 app = dash.Dash(__name__)
@@ -38,9 +47,41 @@ def parse_time_remaining(time_str, period):
     return seconds_in_period + (4 - period) * 720 if period <= 4 else seconds_in_period
 
 def find_games_on_date(date_str, find_finished_games=False):
-    """Fetches game data from the NBA API and returns a list of game dicts."""
+    """Returns a list of game dicts for a date: stats.nba.com first, ESPN as fallback."""
+    cache_key = (date_str, find_finished_games)
+    cached = _games_cache.get(cache_key)
+    if cached and time.time() - cached[0] < GAMES_CACHE_SECONDS:
+        return cached[1]
+
+    games = _find_games_stats_api(date_str)
+    if not games:
+        try:
+            games = fetch_espn_games(date_str)
+            print(f"Using ESPN game list for {date_str} ({len(games)} games).")
+        except Exception as espn_error:
+            print(f"ESPN game list also failed for {date_str}: {espn_error}")
+            games = []
+
+    is_final = lambda game: 'Final' in str(game.get('GAME_STATUS_TEXT', ''))
+    games = [g for g in games if is_final(g) == find_finished_games]
+    _games_cache[cache_key] = (time.time(), games)
+    return games
+
+
+def nba_season_for_date(date_str):
+    """'2026-11-27' -> '2026-27'. Seasons start in October."""
+    year, month = int(date_str[:4]), int(date_str[5:7])
+    start = year if month >= 10 else year - 1
+    return f"{start}-{(start + 1) % 100:02d}"
+
+
+def _find_games_stats_api(date_str):
+    """Fetches all games on a date from stats.nba.com (ScoreboardV2); [] on failure."""
+    global _stats_api_down_until
+    if time.time() < _stats_api_down_until:
+        return []
     try:
-        board = scoreboardv2.ScoreboardV2(game_date=date_str, timeout=30)
+        board = scoreboardv2.ScoreboardV2(game_date=date_str, timeout=STATS_API_TIMEOUT)
         data_frames = board.get_data_frames()
         games_df = data_frames[0]
         
@@ -52,7 +93,7 @@ def find_games_on_date(date_str, find_finished_games=False):
         standings_df = pd.DataFrame() # Default to empty df
         try:
             # Note: LeagueStandingsV3 doesn't take a date, it gets current standings.
-            standings_data = LeagueStandingsV3(season='2025-26', season_type='Regular Season', timeout=30) 
+            standings_data = LeagueStandingsV3(season=nba_season_for_date(date_str), season_type='Regular Season', timeout=STATS_API_TIMEOUT)
             standings_df = standings_data.get_data_frames()[0]
             if not standings_df.empty and 'WINS' in standings_df.columns and 'LOSSES' in standings_df.columns:
                  print(f"Standings data found via LeagueStandingsV3. Merging records.")
@@ -81,14 +122,10 @@ def find_games_on_date(date_str, find_finished_games=False):
         if 'HOME_TEAM_ABBREVIATION' not in final_df.columns:
             final_df[['VISITOR_TEAM_ABBREVIATION', 'HOME_TEAM_ABBREVIATION']] = final_df['GAMECODE'].str.split('/', expand=True)[1].str.findall(r'[A-Z]{3}').tolist()
 
-        if find_finished_games:
-            target_games = final_df[final_df['GAME_STATUS_TEXT'].str.contains('Final')]
-        else:
-            target_games = final_df[~final_df['GAME_STATUS_TEXT'].str.contains('Final')]
-            
-        return target_games.to_dict('records')
+        return final_df.to_dict('records')
     except Exception as e:
-        print(f"Error fetching games for {date_str}: {e}")
+        print(f"stats.nba.com game list failed for {date_str}: {e}. Skipping it for {STATS_API_RETRY_AFTER_SECONDS // 60} min.")
+        _stats_api_down_until = time.time() + STATS_API_RETRY_AFTER_SECONDS
         return []
 
 def get_team_logo_url(team_tricode):
@@ -266,25 +303,28 @@ def create_box_score_table(players, team_tricode):
 
     return html.Table(header + [html.Tbody(full_body)], className='u-full-width', style={'fontSize': '0.9rem', 'marginTop': '1rem'})
 
-# --- 3. Initial Data Fetch for Layout ---
-GAMES_TODAY = find_games_for_dropdown() # This now uses the new logic
-if not GAMES_TODAY:
-    print("No games today, using fallback date for initial layout.")
-    GAMES_TODAY = find_games_on_date('2024-04-10', find_finished_games=True)
-
-GAME_INFO_MAP = {game['value']: { # Note: 'value' is the game_id from the dropdown options
-    'home': game['home_tricode'],
-    'away': game['away_tricode'],
-    'date': game.get('game_date'),
-} for game in GAMES_TODAY if game['value'] != 'NONE'}
+# --- 3. Game Data Helpers ---
+def build_game_info_map(games):
+    """game_id -> team/date info, stored in the page so any worker can serve callbacks."""
+    return {game['value']: {
+        'home': game['home_tricode'],
+        'away': game['away_tricode'],
+        'date': game.get('game_date'),
+    } for game in games if game['value'] != 'NONE'}
 
 
-def fetch_live_game_data(game_id):
+def fetch_live_game_data(game_id, game_info):
     """Return (actions, box_game_data, source) for a game.
 
     Tries the NBA CDN live feeds first; if either request fails, falls back to
     ESPN (reshaped to the same format) so the rest of the callback is unchanged.
+    Games listed from ESPN have no NBA game id, so they go straight to ESPN.
     """
+    if game_id.startswith(ESPN_GAME_ID_PREFIX):
+        actions, box_game_data = fetch_espn_game(
+            game_info.get('date'), game_info.get('home'), game_info.get('away'),
+            event_id=game_id[len(ESPN_GAME_ID_PREFIX):])
+        return actions, box_game_data, 'ESPN'
     try:
         pbp_resp = requests.get(f"https://cdn.nba.com/static/json/liveData/playbyplay/playbyplay_{game_id}.json", timeout=10)
         pbp_resp.raise_for_status()
@@ -293,88 +333,94 @@ def fetch_live_game_data(game_id):
         actions = pbp_resp.json().get('game', {}).get('actions', [])
         return actions, box_resp.json().get('game', {}), 'NBA'
     except (requests.RequestException, ValueError) as cdn_error:
-        info = GAME_INFO_MAP.get(game_id, {})
-        if not info.get('date'):
+        if not game_info.get('date'):
             raise
         print(f"NBA CDN unavailable for {game_id} ({cdn_error}); falling back to ESPN.")
-        actions, box_game_data = fetch_espn_game(info['date'], info['home'], info['away'])
+        actions, box_game_data = fetch_espn_game(game_info['date'], game_info['home'], game_info['away'])
         return actions, box_game_data, 'ESPN'
 
 # --- MODIFIED: Construct the tab labels with team records ---
-game_tabs = []
-for game in GAMES_TODAY:
-    if game['value'] == 'NONE':
-        game_tabs.append(dcc.Tab(label="No Games Found", value="NONE"))
-        continue
-    
-    # Conditionally create the record string if the team has played
-    away_record = ""
-    if game['away_wins'] > 0 or game['away_losses'] > 0:
-        away_record = f" ({game['away_wins']}-{game['away_losses']})"
-    else:
-        away_record = " (0-0)"
+def build_game_tabs(games):
+    game_tabs = []
+    for game in games:
+        if game['value'] == 'NONE':
+            game_tabs.append(dcc.Tab(label="No Games Found", value="NONE"))
+            continue
 
-    home_record = ""
-    if game['home_wins'] > 0 or game['home_losses'] > 0:
-        home_record = f" ({game['home_wins']}-{game['home_losses']})"
-    else:
-        home_record = " (0-0)"
+        # Conditionally create the record string if the team has played
+        away_record = ""
+        if game['away_wins'] > 0 or game['away_losses'] > 0:
+            away_record = f" ({game['away_wins']}-{game['away_losses']})"
+        else:
+            away_record = " (0-0)"
 
-    label_text = f"{game['away_tricode']}{away_record} @ {game['home_tricode']}{home_record}"
+        home_record = ""
+        if game['home_wins'] > 0 or game['home_losses'] > 0:
+            home_record = f" ({game['home_wins']}-{game['home_losses']})"
+        else:
+            home_record = " (0-0)"
 
-    status_text = game['status']
-    if ':' in status_text:
-        label_text += f" ({status_text})"
+        label_text = f"{game['away_tricode']}{away_record} @ {game['home_tricode']}{home_record}"
 
+        status_text = game['status']
+        if ':' in status_text:
+            label_text += f" ({status_text})"
 
-    game_tabs.append(dcc.Tab(label=label_text, 
-                             value=game['value'], 
-                            style={'padding': '1rem', 'fontWeight': '500', 'minWidth': '320px'}, 
-                            selected_style={'padding': '1rem', 'fontWeight': 'bold', 'borderBottom': '3px solid #3B82F6', 'minWidth': '320px'}))
+        game_tabs.append(dcc.Tab(label=label_text,
+                                 value=game['value'],
+                                style={'padding': '1rem', 'fontWeight': '500', 'minWidth': '320px'},
+                                selected_style={'padding': '1rem', 'fontWeight': 'bold', 'borderBottom': '3px solid #3B82F6', 'minWidth': '320px'}))
+    return game_tabs
 
 
 # --- 4. Define the App Layout ---
-todays_date_str = datetime.now().strftime('%B %d, %Y')
-app.layout = html.Div(style={'fontFamily': 'Inter, sans-serif', 'backgroundColor': "#a4c1e8", 'padding': '2rem', 'minHeight': '100vh'}, children=[
-    html.H1("Live NBA Scoreboard", style={'textAlign': 'center', 'color': '#111827'}),
-    html.P(id='subtitle-date', style={'textAlign': 'center', 'color': '#4B5563', 'marginBottom': '2rem'}),
-    # --- MODIFIED: Wrap Tabs in a scrollable Div ---
-    html.Div(
-        style={'maxWidth': '1200px', 'margin': '0 auto', 'borderBottom': '1px solid #d1d5db'},
-        children=[
-             dcc.Tabs(
-                id="game-tabs",
-                value=GAMES_TODAY[0]['value'] if GAMES_TODAY else None,
-                children=game_tabs,
-                style={'whiteSpace': 'nowrap'}, # Prevents wrapping
-                parent_style={'overflowX': 'auto'} # Allows parent div to scroll
-            )
-        ]
-    ),
+def serve_layout():
+    """Built on every page load so the game list is always for the current NBA day."""
+    games_today = find_games_for_dropdown()
+    return html.Div(style={'fontFamily': 'Inter, sans-serif', 'backgroundColor': "#a4c1e8", 'padding': '2rem', 'minHeight': '100vh'}, children=[
+        html.H1("Live NBA Scoreboard", style={'textAlign': 'center', 'color': '#111827'}),
+        html.P(id='subtitle-date', style={'textAlign': 'center', 'color': '#4B5563', 'marginBottom': '2rem'}),
+        # --- MODIFIED: Wrap Tabs in a scrollable Div ---
+        html.Div(
+            style={'maxWidth': '1200px', 'margin': '0 auto', 'borderBottom': '1px solid #d1d5db'},
+            children=[
+                 dcc.Tabs(
+                    id="game-tabs",
+                    value=games_today[0]['value'] if games_today else None,
+                    children=build_game_tabs(games_today),
+                    style={'whiteSpace': 'nowrap'}, # Prevents wrapping
+                    parent_style={'overflowX': 'auto'} # Allows parent div to scroll
+                )
+            ]
+        ),
+        
+        # --- MODIFIED: Wrap plots in a styled card ---
+        html.Div(style={'backgroundColor': 'white', 'borderRadius': '1.5rem', 'padding': '2rem', 'maxWidth': '1200px', 'margin': '2rem auto', 'boxShadow': '0 10px 15px -3px rgba(0, 0, 0, 0.1)'}, children=[
+            html.Div(id='win-prob-display', style={'textAlign': 'center', 'fontSize': '2.25rem', 'fontWeight': 'bold', 'color': '#1E40AF'}),
+            dcc.Graph(id='win-prob-chart'),
+            html.Div(id='score-display', style={'textAlign': 'center', 'fontSize': '2.25rem', 'fontWeight': 'bold', 'marginTop': '2rem', 'color': '#1F2937'}),
+            # --- NEW: Div to display the live commentary ---
+            html.Div(id='commentary-display', style={'textAlign': 'center', 'fontSize': '1.1rem', 'color': '#4B5563', 'marginTop': '0.5rem', 'minHeight': '2rem'}),
     
-    # --- MODIFIED: Wrap plots in a styled card ---
-    html.Div(style={'backgroundColor': 'white', 'borderRadius': '1.5rem', 'padding': '2rem', 'maxWidth': '1200px', 'margin': '2rem auto', 'boxShadow': '0 10px 15px -3px rgba(0, 0, 0, 0.1)'}, children=[
-        html.Div(id='win-prob-display', style={'textAlign': 'center', 'fontSize': '2.25rem', 'fontWeight': 'bold', 'color': '#1E40AF'}),
-        dcc.Graph(id='win-prob-chart'),
-        html.Div(id='score-display', style={'textAlign': 'center', 'fontSize': '2.25rem', 'fontWeight': 'bold', 'marginTop': '2rem', 'color': '#1F2937'}),
-        # --- NEW: Div to display the live commentary ---
-        html.Div(id='commentary-display', style={'textAlign': 'center', 'fontSize': '1.1rem', 'color': '#4B5563', 'marginTop': '0.5rem', 'minHeight': '2rem'}),
-
-        dcc.Graph(id='score-trend-chart'),
-        # --- NEW: Section for Recent Plays ---
-        html.H3("Recent Plays", style={'textAlign': 'center', 'fontSize': '1.5rem', 'fontWeight': 'bold', 'marginTop': '3rem', 'color': '#1F2937'}),
-        html.Div(id='recent-plays-display', style={'marginTop': '1rem', 'maxHeight': '390px', 'overflowY': 'auto', 'border': '1px solid #e5e7eb', 'borderRadius': '0.75rem', 'padding': '1rem'}),
-
-        # Box Score Section
-        html.Div(style={'marginTop': '3rem'}, children=[
-             html.H3("Box Score", style={'textAlign': 'center', 'fontSize': '1.5rem', 'fontWeight': 'bold', 'marginBottom': '1rem', 'color': '#1F2937'}),
-             html.Div(id='away-box-score-container', style={'marginBottom': '2rem'}),
-             html.Div(id='home-box-score-container')
-        ])
-    ]),
+            dcc.Graph(id='score-trend-chart'),
+            # --- NEW: Section for Recent Plays ---
+            html.H3("Recent Plays", style={'textAlign': 'center', 'fontSize': '1.5rem', 'fontWeight': 'bold', 'marginTop': '3rem', 'color': '#1F2937'}),
+            html.Div(id='recent-plays-display', style={'marginTop': '1rem', 'maxHeight': '390px', 'overflowY': 'auto', 'border': '1px solid #e5e7eb', 'borderRadius': '0.75rem', 'padding': '1rem'}),
     
-    dcc.Interval(id='interval-component', interval=10*1000, n_intervals=0)
-])
+            # Box Score Section
+            html.Div(style={'marginTop': '3rem'}, children=[
+                 html.H3("Box Score", style={'textAlign': 'center', 'fontSize': '1.5rem', 'fontWeight': 'bold', 'marginBottom': '1rem', 'color': '#1F2937'}),
+                 html.Div(id='away-box-score-container', style={'marginBottom': '2rem'}),
+                 html.Div(id='home-box-score-container')
+            ])
+        ]),
+        
+        dcc.Interval(id='interval-component', interval=10*1000, n_intervals=0),
+        dcc.Store(id='game-info-store', data=build_game_info_map(games_today)),
+    ])
+
+
+app.layout = serve_layout
 
 # --- 5. Define the Callback for Live Updates ---
 clientside_callback(
@@ -400,15 +446,17 @@ clientside_callback(
      Output('away-box-score-container', 'children'),
      Output('home-box-score-container', 'children')],
     [Input('interval-component', 'n_intervals'),
-     Input('game-tabs', 'value')]
+     Input('game-tabs', 'value')],
+    [State('game-info-store', 'data')]
 )
-def update_live_charts(n, game_id):
+def update_live_charts(n, game_id, game_info_map=None):
     if not game_id:
         empty_fig = go.Figure().update_layout(title="Please select a game to track", xaxis_visible=False, yaxis_visible=False, paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)')
         return empty_fig, empty_fig, "", "", "", html.Ul(), html.Div(), html.Div()
 
+    game_info = (game_info_map or {}).get(game_id, {})
     try:
-        actions, box_game_data, data_source = fetch_live_game_data(game_id)
+        actions, box_game_data, data_source = fetch_live_game_data(game_id, game_info)
         df = pd.DataFrame(actions)
 
         if df.empty:
@@ -428,8 +476,8 @@ def update_live_charts(n, game_id):
         features.rename(columns={'PERIOD_FOR_MODEL': 'PERIOD'}, inplace=True)
         prob_history = model.predict_proba(features)[:, 1].tolist() if model else [0.5] * len(df)
         
-        home_team = GAME_INFO_MAP.get(game_id, {}).get('home', 'Home')
-        away_team = GAME_INFO_MAP.get(game_id, {}).get('away', 'Away')
+        home_team = game_info.get('home', 'Home')
+        away_team = game_info.get('away', 'Away')
         
         last_play = df.iloc[-1]
         home_score, away_score = last_play['HOME_SCORE'], last_play['AWAY_SCORE']
